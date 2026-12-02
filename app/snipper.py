@@ -1,5 +1,9 @@
+import ctypes
 import gc
 import os
+
+os.environ.setdefault("OPENCV_FFMPEG_THREADS", "1")
+
 from pathlib import Path
 import re
 import subprocess
@@ -15,6 +19,15 @@ ARTIFACTS_DIR = Path("artifacts")
 
 def get_ram_mb() -> float:
     return psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
+
+
+def trim_memory() -> None:
+    """Collects Python garbage and forces glibc on Linux to return free heap pages to the OS."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 
 def has_audio_stream(video_path: str) -> bool:
@@ -64,29 +77,27 @@ class LowRamSigLIPClipper:
         self.logit_scale = float(params["logit_scale"])
         self.logit_bias = float(params["logit_bias"])
 
-        sess_opts = ort.SessionOptions()
-        sess_opts.intra_op_num_threads = 1
-        sess_opts.enable_cpu_mem_arena = False
-        sess_opts.enable_mem_pattern = False
+        self.sess_opts = ort.SessionOptions()
+        self.sess_opts.intra_op_num_threads = 1
+        self.sess_opts.enable_cpu_mem_arena = False
+        self.sess_opts.enable_mem_pattern = False
 
+        self.txt_model_path = str(artifacts_dir / "siglip_text_int8.onnx")
         self.vis_sess = ort.InferenceSession(
             str(artifacts_dir / "siglip_vision_int8.onnx"),
-            sess_options=sess_opts,
+            sess_options=self.sess_opts,
             providers=["CPUExecutionProvider"],
         )
-        self.txt_sess = ort.InferenceSession(
-            str(artifacts_dir / "siglip_text_int8.onnx"),
-            sess_options=sess_opts,
-            providers=["CPUExecutionProvider"],
-        )
+        trim_memory()
 
-    def _encode_prompt(self, prompt: str) -> np.ndarray:
+    def _encode_prompt(self, txt_sess: ort.InferenceSession, prompt: str) -> np.ndarray:
         ids = self.sp.encode(prompt, out_type=int)[:63] + [1]
         padded = ids + [1] * (64 - len(ids))
-        emb = self.txt_sess.run(None, {"input_ids": np.array([padded], dtype=np.int64)})[0]
+        emb = txt_sess.run(None, {"input_ids": np.array([padded], dtype=np.int64)})[0]
         return emb / np.maximum(np.linalg.norm(emb, axis=-1, keepdims=True), 1e-12)
 
     def encode_query(self, query: str) -> np.ndarray:
+        """Loads text encoder temporarily, computes query vector, and frees ~130 MB RSS immediately."""
         clean = re.sub(r"\s+", " ", query.strip().lower()).rstrip(".")
         if clean.startswith("this is"):
             prompts = [f"{clean}."]
@@ -95,7 +106,18 @@ class LowRamSigLIPClipper:
                 f"this is a photo of {clean}.",
                 f"{clean}.",
             ]
-        embs = [self._encode_prompt(p) for p in prompts]
+
+        txt_sess = ort.InferenceSession(
+            self.txt_model_path,
+            sess_options=self.sess_opts,
+            providers=["CPUExecutionProvider"],
+        )
+        try:
+            embs = [self._encode_prompt(txt_sess, p) for p in prompts]
+        finally:
+            del txt_sess
+            trim_memory()
+
         avg = np.mean(embs, axis=0)
         return avg / np.maximum(np.linalg.norm(avg, axis=-1, keepdims=True), 1e-12)
 
@@ -110,7 +132,7 @@ class LowRamSigLIPClipper:
         return float((vis_emb @ pos_emb.T).squeeze()) * self.logit_scale + self.logit_bias
 
     def score_frame_logit(self, bgr_frame: np.ndarray, pos_emb: np.ndarray) -> float:
-        """Scores full frame and runs 70% center crop on strong candidate frames (logit > -7.2)."""
+        """Scores full frame and runs 70% center crop only on strong candidate frames (logit > -7.2)."""
         full_view = cv2.resize(bgr_frame, (224, 224), interpolation=cv2.INTER_LINEAR)
         best_logit = self._run_view_logit(full_view, pos_emb)
 
@@ -121,6 +143,38 @@ class LowRamSigLIPClipper:
                 best_logit = center_logit
 
         return best_logit
+
+    def _extract_clip_ffmpeg(
+        self, video_path: str, clip_file: Path, s_sec: float, clip_dur: float, video_has_audio: bool
+    ) -> bool:
+        """Uses zero-encode stream copy (<15 MB RAM) first; falls back to 1-thread x264 if needed."""
+        copy_cmd = [
+            "ffmpeg", "-y", "-ss", f"{s_sec:.3f}", "-i", video_path,
+            "-t", f"{clip_dur:.3f}", "-c", "copy",
+            "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
+            str(clip_file),
+        ]
+        proc = subprocess.run(copy_cmd, capture_output=True, text=True)
+        if proc.returncode == 0 and clip_file.exists() and clip_file.stat().st_size > 0:
+            return True
+
+        encode_cmd = [
+            "ffmpeg", "-y", "-ss", f"{s_sec:.3f}", "-i", video_path,
+            "-t", f"{clip_dur:.3f}", "-c:v", "libx264", "-preset", "ultrafast",
+            "-threads", "1", "-rc-lookahead", "0", "-refs", "1",
+            "-crf", "24", "-pix_fmt", "yuv420p",
+        ]
+        if video_has_audio:
+            encode_cmd.extend(["-c:a", "aac", "-b:a", "96k"])
+        else:
+            encode_cmd.append("-an")
+        encode_cmd.extend(["-movflags", "+faststart", str(clip_file)])
+
+        proc = subprocess.run(encode_cmd, capture_output=True, text=True)
+        if proc.returncode != 0 or not clip_file.exists() or clip_file.stat().st_size == 0:
+            print(f"FFmpeg error:\n{proc.stderr}", flush=True)
+            return False
+        return True
 
     def snip_video(
         self,
@@ -146,12 +200,11 @@ class LowRamSigLIPClipper:
         est_frames = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
         est_duration = (est_frames / fps) if est_frames > 0 else 0.0
 
-        # Use 1.0s stride on videos >25s so Render's 0.1 vCPU finishes well before the 100s timeout
         effective_step = 1.0 if est_duration > 25.0 else step_sec
         stride = max(1, int(round(fps * effective_step)))
 
         print(f"Starting video scan (sampling every {effective_step:.2f}s)...", flush=True)
-        scored: list[tuple[float, float]] = []  # (timestamp_sec, calibrated_logit)
+        scored: list[tuple[float, float]] = []
         hists: list[np.ndarray] = []
         frame_idx = 0
         last_sec = 0.0
@@ -166,10 +219,7 @@ class LowRamSigLIPClipper:
                 logit = self.score_frame_logit(frame, pos_emb)
                 scored.append((sec, logit))
                 hists.append(frame_histogram(frame))
-                print(
-                    f"Scored t={sec:5.2f}s | logit={logit:+.2f}",
-                    flush=True,
-                )
+                print(f"Scored t={sec:5.2f}s | logit={logit:+.2f}", flush=True)
             else:
                 if not cap.grab():
                     break
@@ -177,7 +227,7 @@ class LowRamSigLIPClipper:
             frame_idx += 1
 
         cap.release()
-        gc.collect()
+        trim_memory()
 
         duration = max(last_sec + (1.0 / fps), effective_step)
         print(
@@ -191,14 +241,13 @@ class LowRamSigLIPClipper:
 
         logits = np.array([x[1] for x in scored], dtype=np.float32)
         max_logit = float(np.max(logits))
-        logit_floor = -8.5      # Noise ceiling
-        min_peak_logit = -6.5   # Minimum peak signal required
+        logit_floor = -8.5
+        min_peak_logit = -6.5
 
         print(f"Peak logit: {max_logit:+.2f} (min required: {min_peak_logit:+.2f})", flush=True)
         if max_logit < min_peak_logit:
             return []
 
-        # Detect same-shot continuity between consecutive samples
         same_shot = [False] * len(scored)
         for i in range(1, len(scored)):
             same_shot[i] = safe_hist_corr(hists[i - 1], hists[i]) >= cut_corr_threshold
@@ -206,8 +255,6 @@ class LowRamSigLIPClipper:
         denom = max(max_logit - logit_floor, 1e-6)
         norm_scores = [float(np.clip((logit - logit_floor) / denom, 0.0, 1.0)) for _, logit in scored]
 
-        # 1. Seed frames must clear `threshold` (0.55)
-        # 2. Expand to full scene boundaries ONLY inside the same camera shot where subject remains visible (>= 0.15)
         presence_floor = min(0.15, threshold * 0.5)
         active = [s >= threshold for s in norm_scores]
 
@@ -220,12 +267,8 @@ class LowRamSigLIPClipper:
 
         for (sec, logit), norm, is_active in zip(scored, norm_scores, active):
             if is_active:
-                print(
-                    f"Matched t={sec:5.2f}s | score={norm:.3f} | logit={logit:+.2f}",
-                    flush=True,
-                )
+                print(f"Matched t={sec:5.2f}s | score={norm:.3f} | logit={logit:+.2f}", flush=True)
 
-        # Group contiguous active frames within the same camera shot into full-length clips
         matches: list[tuple[float, float, float]] = []
         i = 0
         while i < len(scored):
@@ -243,7 +286,7 @@ class LowRamSigLIPClipper:
                 i += 1
 
         del hists, scored, norm_scores
-        gc.collect()
+        trim_memory()
 
         if top_k is not None and top_k > 0 and len(matches) > top_k:
             matches = sorted(matches, key=lambda x: x[2], reverse=True)[:top_k]
@@ -256,20 +299,7 @@ class LowRamSigLIPClipper:
             if clip_dur <= 0.1:
                 continue
             clip_file = out_path / f"clip_{idx:02d}_{s_sec:.1f}s-{e_sec:.1f}s.mp4"
-            cmd = [
-                "ffmpeg", "-y", "-ss", f"{s_sec:.3f}", "-i", video_path,
-                "-t", f"{clip_dur:.3f}", "-c:v", "libx264", "-preset", "ultrafast",
-                "-crf", "23", "-pix_fmt", "yuv420p",
-            ]
-            if video_has_audio:
-                cmd.extend(["-c:a", "aac", "-b:a", "128k"])
-            else:
-                cmd.append("-an")
-            cmd.extend(["-movflags", "+faststart", str(clip_file)])
-
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode != 0 or not clip_file.exists() or clip_file.stat().st_size == 0:
-                print(f"FFmpeg error on clip {idx}:\n{proc.stderr}", flush=True)
+            if not self._extract_clip_ffmpeg(video_path, clip_file, s_sec, clip_dur, video_has_audio):
                 continue
 
             results.append({
