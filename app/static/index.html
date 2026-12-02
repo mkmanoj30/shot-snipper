@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Visual Video Snipper</title>
+  <title>Shot Snipper</title>
   <style>
     body {
       font-family: system-ui, -apple-system, sans-serif;
@@ -71,8 +71,8 @@
 </head>
 <body>
   <div class="card">
-    <h1>Visual Video Snipper</h1>
-    <div class="sub">Local ONNX SigLIP + PySceneDetect + FFmpeg (&lt;512 MB RAM)</div>
+    <h1>Shot Snipper</h1>
+    <div class="sub">INT8 ONNX SigLIP + HSV Shot Segmentation + FFmpeg (&lt;512 MB RAM)</div>
     <div class="ram-pill" id="ramBadge">Server RAM: checking...</div>
 
     <form id="snipForm">
@@ -80,16 +80,16 @@
       <input type="file" id="video" name="video" accept="video/*" required />
 
       <label for="query">2. Describe the scene to extract</label>
-      <input type="text" id="query" name="query" placeholder="e.g., a red car driving on a road" required />
+      <input type="text" id="query" name="query" placeholder="e.g., a lion walking in grass" required />
 
       <div class="row">
         <div>
-          <label for="threshold">Cosine Tolerance (0.02 = strict, 0.05 = broad)</label>
+          <label for="threshold">Sensitivity (0.55 = balanced, 0.75 = strict)</label>
           <input type="number" id="threshold" name="threshold" value="0.55" step="0.05" min="0.10" max="0.95" />
         </div>
         <div>
           <label for="top_k">Max Clips (Top-K)</label>
-          <input type="number" id="top_k" name="top_k" value="3" min="1" max="20" />
+          <input type="number" id="top_k" name="top_k" value="3" min="0" max="20" />
         </div>
       </div>
 
@@ -100,17 +100,23 @@
   </div>
 
   <script>
-    async function refreshRam() {
+    async function refreshRam(retry = true) {
+      const badge = document.getElementById("ramBadge");
       try {
-        const res = await fetch("/health");
+        const res = await fetch("/health", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        document.getElementById("ramBadge").textContent =
-          `Server RAM: ${data.rss_mb} MB / ${data.ram_limit_mb} MB`;
+        if (typeof data.rss_mb === "number") {
+          badge.textContent = `Server RAM: ${data.rss_mb} MB / ${data.ram_limit_mb ?? 512} MB`;
+        } else {
+          badge.textContent = "Server RAM: <512 MB";
+        }
       } catch {
-        document.getElementById("ramBadge").textContent = "Server RAM: unavailable";
+        badge.textContent = "Server RAM: waking up...";
+        if (retry) setTimeout(() => refreshRam(true), 3000);
       }
     }
-    refreshRam();
+    refreshRam(true);
 
     document.getElementById("snipForm").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -121,7 +127,7 @@
       btn.disabled = true;
       btn.textContent = "Scanning scenes & running ONNX...";
       status.className = "info";
-      status.textContent = "Processing video on CPU. This usually takes 5–20 seconds...";
+      status.textContent = "Processing video on CPU. This usually takes 10–35 seconds...";
 
       try {
         const res = await fetch("/api/snip", { method: "POST", body: formData });
@@ -131,7 +137,8 @@
         }
 
         const count = res.headers.get("X-Clips-Count") || "?";
-        const peakRam = res.headers.get("X-Peak-RSS-MB") || "?";
+        const peakRam = res.headers.get("X-Peak-RSS-MB");
+        const ramNote = peakRam ? ` (Peak RAM: ${peakRam} MB)` : "";
         const blob = await res.blob();
 
         const url = URL.createObjectURL(blob);
@@ -144,14 +151,14 @@
         URL.revokeObjectURL(url);
 
         status.className = "ok";
-        status.textContent = `Downloaded ${count} clip(s) in matched_clips.zip (Peak RAM: ${peakRam} MB).`;
+        status.textContent = `Downloaded ${count} clip(s) in matched_clips.zip${ramNote}.`;
       } catch (err) {
         status.className = "err";
         status.textContent = err.message;
       } finally {
         btn.disabled = false;
         btn.textContent = "Snip Matching Scenes";
-        refreshRam();
+        refreshRam(false);
       }
     });
   </script>

@@ -144,7 +144,10 @@ async def snip_endpoint(
             path=str(zip_path),
             media_type="application/zip",
             filename="matched_clips.zip",
-            headers={"X-Clips-Count": str(len(clips))},
+            headers={
+                "X-Clips-Count": str(len(clips)),
+                "X-Peak-RSS-MB": str(round(get_ram_mb(), 1)),
+            },
         )
     except HTTPException:
         raise
