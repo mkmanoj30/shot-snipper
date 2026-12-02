@@ -33,7 +33,7 @@ async def lifespan(app: FastAPI):
     shutil.rmtree(TEMP_ROOT, ignore_errors=True)
 
 
-app = FastAPI(title="Visual Video Snipper", lifespan=lifespan)
+app = FastAPI(title="Shot Snipper", lifespan=lifespan)
 
 
 def cleanup_dir(path: Path) -> None:
@@ -46,6 +46,7 @@ async def index():
     return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
 
 
+@app.get("/api/status")
 @app.get("/health")
 async def health():
     return {

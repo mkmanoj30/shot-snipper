@@ -1,3 +1,4 @@
+import gc
 import os
 from pathlib import Path
 import re
@@ -64,7 +65,7 @@ class LowRamSigLIPClipper:
         self.logit_bias = float(params["logit_bias"])
 
         sess_opts = ort.SessionOptions()
-        sess_opts.intra_op_num_threads = 2
+        sess_opts.intra_op_num_threads = 1
         sess_opts.enable_cpu_mem_arena = False
         sess_opts.enable_mem_pattern = False
 
@@ -109,11 +110,11 @@ class LowRamSigLIPClipper:
         return float((vis_emb @ pos_emb.T).squeeze()) * self.logit_scale + self.logit_bias
 
     def score_frame_logit(self, bgr_frame: np.ndarray, pos_emb: np.ndarray) -> float:
-        """Scores full frame and runs 70% center crop on candidate frames (logit > -8.5)."""
+        """Scores full frame and runs 70% center crop on strong candidate frames (logit > -7.2)."""
         full_view = cv2.resize(bgr_frame, (224, 224), interpolation=cv2.INTER_LINEAR)
         best_logit = self._run_view_logit(full_view, pos_emb)
 
-        if best_logit > -8.5:
+        if best_logit > -7.2:
             center_view = focused_center_crop(bgr_frame, scale=0.70, size=224)
             center_logit = self._run_view_logit(center_view, pos_emb)
             if center_logit > best_logit:
@@ -142,9 +143,14 @@ class LowRamSigLIPClipper:
         cap = cv2.VideoCapture(video_path)
         raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         fps = raw_fps if 0.0 < raw_fps <= 240.0 else 30.0
-        stride = max(1, int(round(fps * step_sec)))
+        est_frames = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+        est_duration = (est_frames / fps) if est_frames > 0 else 0.0
 
-        print(f"Starting video scan (sampling every {step_sec:.2f}s)...", flush=True)
+        # Use 1.0s stride on videos >25s so Render's 0.1 vCPU finishes well before the 100s timeout
+        effective_step = 1.0 if est_duration > 25.0 else step_sec
+        stride = max(1, int(round(fps * effective_step)))
+
+        print(f"Starting video scan (sampling every {effective_step:.2f}s)...", flush=True)
         scored: list[tuple[float, float]] = []  # (timestamp_sec, calibrated_logit)
         hists: list[np.ndarray] = []
         frame_idx = 0
@@ -171,7 +177,9 @@ class LowRamSigLIPClipper:
             frame_idx += 1
 
         cap.release()
-        duration = max(last_sec + (1.0 / fps), step_sec)
+        gc.collect()
+
+        duration = max(last_sec + (1.0 / fps), effective_step)
         print(
             f"Scanned {len(scored)} frames over {duration:.1f}s. "
             f"[Peak RAM] {get_ram_mb():.1f} MB",
@@ -190,7 +198,7 @@ class LowRamSigLIPClipper:
         if max_logit < min_peak_logit:
             return []
 
-        # Detect same-shot continuity between consecutive 0.5s samples
+        # Detect same-shot continuity between consecutive samples
         same_shot = [False] * len(scored)
         for i in range(1, len(scored)):
             same_shot[i] = safe_hist_corr(hists[i - 1], hists[i]) >= cut_corr_threshold
@@ -225,14 +233,17 @@ class LowRamSigLIPClipper:
                 j = i
                 while j + 1 < len(scored) and active[j + 1] and same_shot[j + 1]:
                     j += 1
-                s_sec = max(0.0, round(scored[i][0] - 0.5 * step_sec, 2))
-                e_sec = min(round(duration, 2), round(scored[j][0] + 0.5 * step_sec, 2))
+                s_sec = max(0.0, round(scored[i][0] - 0.5 * effective_step, 2))
+                e_sec = min(round(duration, 2), round(scored[j][0] + 0.5 * effective_step, 2))
                 if round(e_sec - s_sec, 2) >= min_clip_sec:
                     peak_score = float(np.max(norm_scores[i : j + 1]))
                     matches.append((s_sec, e_sec, peak_score))
                 i = j + 1
             else:
                 i += 1
+
+        del hists, scored, norm_scores
+        gc.collect()
 
         if top_k is not None and top_k > 0 and len(matches) > top_k:
             matches = sorted(matches, key=lambda x: x[2], reverse=True)[:top_k]

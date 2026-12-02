@@ -103,7 +103,7 @@
     async function refreshRam(retry = true) {
       const badge = document.getElementById("ramBadge");
       try {
-        const res = await fetch("/health", { cache: "no-store" });
+        const res = await fetch("/api/status", { cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (typeof data.rss_mb === "number") {
@@ -122,6 +122,14 @@
       e.preventDefault();
       const btn = document.getElementById("submitBtn");
       const status = document.getElementById("status");
+      const fileInput = document.getElementById("video");
+
+      if (fileInput.files.length && fileInput.files[0].size > 100 * 1024 * 1024) {
+        status.className = "err";
+        status.textContent = "Video exceeds the 100 MB limit for the 512 MB server.";
+        return;
+      }
+
       const formData = new FormData(e.target);
 
       btn.disabled = true;
@@ -132,8 +140,9 @@
       try {
         const res = await fetch("/api/snip", { method: "POST", body: formData });
         if (!res.ok) {
-          const err = await res.json().catch(() => ({ detail: res.statusText }));
-          throw new Error(err.detail || "Request failed");
+          const err = await res.json().catch(() => null);
+          const detail = err?.detail || `Server error (HTTP ${res.status} — container timed out or restarted)`;
+          throw new Error(detail);
         }
 
         const count = res.headers.get("X-Clips-Count") || "?";
