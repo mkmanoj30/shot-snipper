@@ -1,0 +1,2 @@
+cd test\visual-video-snipper
+D:\Miniconda\python.exe -u -m uvicorn app.main:app --port 8000 --log-level info

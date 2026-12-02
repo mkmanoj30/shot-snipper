@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Visual Video Snipper</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      max-width: 560px;
+      margin: 48px auto;
+      padding: 0 20px;
+    }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 24px;
+    }
+    h1 { margin: 0 0 6px; font-size: 1.4rem; }
+    .sub { color: #94a3b8; font-size: 0.9rem; margin-bottom: 20px; }
+    .ram-pill {
+      display: inline-block;
+      background: #0f172a;
+      border: 1px solid #334155;
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-size: 0.8rem;
+      color: #38bdf8;
+      margin-bottom: 18px;
+    }
+    label { display: block; font-size: 0.88rem; margin: 14px 0 6px; color: #cbd5e1; }
+    input[type="file"], input[type="text"], input[type="number"] {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 10px;
+      border-radius: 8px;
+      border: 1px solid #475569;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 0.95rem;
+    }
+    .row { display: flex; gap: 12px; }
+    .row > div { flex: 1; }
+    button {
+      width: 100%;
+      margin-top: 20px;
+      padding: 12px;
+      border: none;
+      border-radius: 8px;
+      background: #3b82f6;
+      color: white;
+      font-weight: 600;
+      font-size: 1rem;
+      cursor: pointer;
+    }
+    button:disabled { background: #475569; cursor: not-allowed; }
+    #status {
+      margin-top: 16px;
+      font-size: 0.9rem;
+      padding: 10px 12px;
+      border-radius: 8px;
+      display: none;
+    }
+    .info { display: block !important; background: #172554; color: #93c5fd; }
+    .ok   { display: block !important; background: #052e16; color: #86efac; }
+    .err  { display: block !important; background: #450a0a; color: #fca5a5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Visual Video Snipper</h1>
+    <div class="sub">Local ONNX SigLIP + PySceneDetect + FFmpeg (&lt;512 MB RAM)</div>
+    <div class="ram-pill" id="ramBadge">Server RAM: checking...</div>
+
+    <form id="snipForm">
+      <label for="video">1. Select Video (.mp4, max 100 MB)</label>
+      <input type="file" id="video" name="video" accept="video/*" required />
+
+      <label for="query">2. Describe the scene to extract</label>
+      <input type="text" id="query" name="query" placeholder="e.g., a red car driving on a road" required />
+
+      <div class="row">
+        <div>
+          <label for="threshold">Cosine Tolerance (0.02 = strict, 0.05 = broad)</label>
+          <input type="number" id="threshold" name="threshold" value="0.55" step="0.05" min="0.10" max="0.95" />
+        </div>
+        <div>
+          <label for="top_k">Max Clips (Top-K)</label>
+          <input type="number" id="top_k" name="top_k" value="3" min="1" max="20" />
+        </div>
+      </div>
+
+      <button type="submit" id="submitBtn">Snip Matching Scenes</button>
+    </form>
+
+    <div id="status"></div>
+  </div>
+
+  <script>
+    async function refreshRam() {
+      try {
+        const res = await fetch("/health");
+        const data = await res.json();
+        document.getElementById("ramBadge").textContent =
+          `Server RAM: ${data.rss_mb} MB / ${data.ram_limit_mb} MB`;
+      } catch {
+        document.getElementById("ramBadge").textContent = "Server RAM: unavailable";
+      }
+    }
+    refreshRam();
+
+    document.getElementById("snipForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("submitBtn");
+      const status = document.getElementById("status");
+      const formData = new FormData(e.target);
+
+      btn.disabled = true;
+      btn.textContent = "Scanning scenes & running ONNX...";
+      status.className = "info";
+      status.textContent = "Processing video on CPU. This usually takes 5–20 seconds...";
+
+      try {
+        const res = await fetch("/api/snip", { method: "POST", body: formData });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ detail: res.statusText }));
+          throw new Error(err.detail || "Request failed");
+        }
+
+        const count = res.headers.get("X-Clips-Count") || "?";
+        const peakRam = res.headers.get("X-Peak-RSS-MB") || "?";
+        const blob = await res.blob();
+
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "matched_clips.zip";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+
+        status.className = "ok";
+        status.textContent = `Downloaded ${count} clip(s) in matched_clips.zip (Peak RAM: ${peakRam} MB).`;
+      } catch (err) {
+        status.className = "err";
+        status.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Snip Matching Scenes";
+        refreshRam();
+      }
+    });
+  </script>
+</body>
+</html>
