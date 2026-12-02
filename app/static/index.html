@@ -135,7 +135,7 @@
       btn.disabled = true;
       btn.textContent = "Scanning scenes & running ONNX...";
       status.className = "info";
-      status.textContent = "Processing video on CPU. This usually takes 10–35 seconds...";
+      status.textContent = "Processing video on CPU. This usually takes 5–10 minutes...";
 
       try {
         const res = await fetch("/api/snip", { method: "POST", body: formData });
