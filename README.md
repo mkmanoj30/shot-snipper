@@ -1,9 +1,8 @@
-# Visual Video Snipper
+# Shot Snipper (Visual Video Snipper)
 
-A local web app that finds video moments matching a natural-language visual
-description. It uses INT8-quantized SigLIP ONNX models for frame scoring,
-OpenCV for video sampling and shot-boundary checks, and FFmpeg to export clips.
-Inference runs on CPU.
+Zero-shot semantic video clipping powered by INT8 ONNX SigLIP, FastAPI, OpenCV,
+and FFmpeg. It is designed for memory-constrained environments; inference runs
+on CPU.
 
 ## Requirements
 
